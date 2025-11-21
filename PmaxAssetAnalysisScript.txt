@@ -1,0 +1,355 @@
+// === CONFIG ===
+const SHEET_URL   = 'https://yoursheeturlhere';
+const ZOMBIE_DAYS = 366;  // lookback for 0-click products
+const PROD_DAYS   = 181;  // long-range product lookback
+
+// ---- Best-performer thresholds & cap ----
+// Set to 0 to disable a specific gate (handled post-export)
+const MIN_CLICKS_30D  = 10;
+const MIN_CONV_30D    = 1;
+const MIN_CLICKS_180D = 10;
+const MIN_CONV_180D   = 1;
+const TOP_N           = 200;     // final number of rows you keep on best-performer tabs
+const FETCH_FACTOR    = 5;       // how many times TOP_N to fetch before trimming
+const MIN_FETCH_ROWS  = 1000;    // minimum fetch size safeguard
+
+function main() {
+  if (!SHEET_URL) throw new Error('Please set SHEET_URL to your Google Sheet URL.');
+  const ss = SpreadsheetApp.openByUrl(SHEET_URL);
+
+  // Ensure required tabs exist (created if missing)
+  const tabs = [
+    'r_camp_all', 'r_camp_pmax', 'r_camp_search',
+    'r_dv',
+    'r_prod_t', 'r_prod_t_180',
+    'r_ag',
+    'r_allads', 'r_ads',
+    'zombies',
+    'r_best_30d', 'r_best_180d' // NEW best-performer tabs
+  ];
+  ensureSheetTabs_(ss, tabs);
+
+  // ---- GAQL field shorthands ----
+  const impr        = ' metrics.impressions ';
+  const clicks      = ' metrics.clicks ';
+  const cost        = ' metrics.cost_micros ';
+  const conv        = ' metrics.conversions ';
+  const value       = ' metrics.conversions_value ';
+  const ctr         = ' metrics.ctr ';
+  const avgCpc      = ' metrics.average_cpc ';
+  const views       = ' metrics.video_views ';
+  const cpv         = ' metrics.average_cpv ';
+
+  const segDate     = ' segments.date ';
+  const prodTitle   = ' segments.product_title ';
+  const prodID      = ' segments.product_item_id ';
+  const prodC0      = ' segments.product_custom_attribute0 ';
+  const prodC1      = ' segments.product_custom_attribute1 ';
+  const prodC2      = ' segments.product_custom_attribute2 ';
+  const prodC3      = ' segments.product_custom_attribute3 ';
+  const prodC4      = ' segments.product_custom_attribute4 ';
+
+  const campName    = ' campaign.name ';
+  const chType      = ' campaign.advertising_channel_type ';
+  const campLabels  = ' campaign.labels ';
+
+  const asgName     = ' asset_group.name ';
+  const agStrength  = ' asset_group.ad_strength ';
+  const agStatus    = ' asset_group.status ';
+  const lgType      = ' asset_group_listing_group_filter.type ';
+  const aIdAssetSeg = ' segments.asset_interaction_target.asset ';
+  const interAsset  = ' segments.asset_interaction_target.interaction_on_this_asset ';
+
+  const assetFtype  = ' asset_group_asset.field_type ';
+  const adPmaxPerf  = ' asset_group_asset.performance_label ';
+  const agId        = ' asset_group.id ';
+  const agaAsset    = ' asset_group_asset.asset '; // valid on FROM asset_group_asset
+
+  const aId         = ' asset.id ';
+  const aFinalUrl   = ' asset.final_urls ';
+  const assetName   = ' asset.name ';
+  const assetType   = ' asset.type ';
+  const assetSource = ' asset.source ';
+  const assetText   = ' asset.text_asset.text ';
+  const ytTitle     = ' asset.youtube_video_asset.youtube_video_title ';
+  const ytId        = ' asset.youtube_video_asset.youtube_video_id ';
+
+  // ---- Filters / order ----
+  const date30    = ' segments.date DURING LAST_30_DAYS ';
+  const orderCamp = ' ORDER BY campaign.name ';
+  const orderImpr = ' ORDER BY metrics.impressions DESC ';
+  const agFilter  = ' AND asset_group_listing_group_filter.type != "SUBDIVISION" ';
+  const notInter  = ' AND segments.asset_interaction_target.interaction_on_this_asset != "TRUE" ';
+  const pMaxOnly  = ' AND campaign.advertising_channel_type = "PERFORMANCE_MAX" ';
+  const searchOnly= ' AND campaign.advertising_channel_type = "SEARCH" ';
+
+  // ---- Date ranges (zombie + long-range products) ----
+  const MILLIS_PER_DAY = 1000 * 60 * 60 * 24;
+  const now      = new Date();
+  const from     = new Date(now.getTime() - ZOMBIE_DAYS * MILLIS_PER_DAY);
+  const prodFrom = new Date(now.getTime() - PROD_DAYS   * MILLIS_PER_DAY);
+  const to       = new Date(now.getTime() - 1 * MILLIS_PER_DAY); // yesterday
+  const timeZone = AdsApp.currentAccount().getTimeZone();
+
+  const zombieRange = ` segments.date BETWEEN "${Utilities.formatDate(from, timeZone, 'yyyy-MM-dd')}" AND "${Utilities.formatDate(to, timeZone, 'yyyy-MM-dd')}" `;
+  const prodDate    = ` segments.date BETWEEN "${Utilities.formatDate(prodFrom, timeZone, 'yyyy-MM-dd')}" AND "${Utilities.formatDate(to, timeZone, 'yyyy-MM-dd')}" `;
+
+  // =========================
+  // QUERIES
+  // =========================
+
+  // Campaign-by-day (ALL / PMax / Search)
+  const campFields = [
+    segDate, campName, chType, campLabels,
+    cost, conv, value, impr, clicks, ctr, avgCpc, views, cpv
+  ];
+  const campAllQuery    = 'SELECT ' + campFields.join(',') + ' FROM campaign WHERE ' + date30 + orderCamp;
+  const campPmaxQuery   = 'SELECT ' + campFields.join(',') + ' FROM campaign WHERE ' + date30 + pMaxOnly + orderCamp;
+  const campSearchQuery = 'SELECT ' + campFields.join(',') + ' FROM campaign WHERE ' + date30 + searchOnly + orderCamp;
+
+  // Assets with no interaction (by day)
+  const dvFields = [segDate, campName, chType, aIdAssetSeg, interAsset, cost, conv, value, impr, ctr, avgCpc, views, cpv];
+  const dvQuery  = 'SELECT ' + dvFields.join(',') + ' FROM campaign WHERE ' + date30 + notInter + orderCamp;
+
+  // Product totals (30d and long range)
+  const pFields = [
+    campName, chType, campLabels,
+    prodTitle, prodID, prodC0, prodC1, prodC2, prodC3, prodC4,
+    cost, conv, value, impr, clicks, ctr, avgCpc
+  ];
+  const pQuery      = 'SELECT ' + pFields.join(',') + ' FROM shopping_performance_view WHERE ' + date30 + orderCamp;
+  const pRangeQuery = 'SELECT ' + pFields.join(',') + ' FROM shopping_performance_view WHERE ' + prodDate + orderCamp;
+
+  // Asset group / listing group (by day)
+  const agFields = [
+    segDate, campName, chType, asgName, agStrength, agStatus, lgType,
+    impr, clicks, ctr, avgCpc, cost, conv, value
+  ];
+  const agQuery  = 'SELECT ' + agFields.join(',') + ' FROM asset_group_product_group_view WHERE ' + date30 + agFilter;
+
+  // All assets (inventory) — NO segments.* allowed here
+  const assetFields = [aId, aFinalUrl, assetSource, assetType, ytTitle, ytId, assetText, assetName];
+  const assetQuery  = 'SELECT ' + assetFields.join(',') + ' FROM asset ';
+
+  // PMax asset mappings — use asset_group_asset.asset (not segments.*)
+  const adsFields   = [campName, asgName, agId, agaAsset, assetFtype, adPmaxPerf, agStrength, agStatus, assetSource];
+  const adsQuery    = 'SELECT ' + adsFields.join(',') + ' FROM asset_group_asset ';
+
+  // “Zombie” products (0 clicks in lookback)
+  const zFields     = [prodID, clicks, impr, prodTitle];
+  const zQuery      = 'SELECT ' + zFields.join(',') + ' FROM shopping_performance_view WHERE metrics.clicks < 1 AND ' + zombieRange + orderImpr;
+
+  // === NEW: Best performers (30d & 180d) — no HAVING; filter post-export ===
+  const bestFields  = [
+    campName, chType, campLabels,
+    prodTitle, prodID, prodC0, prodC1, prodC2, prodC3, prodC4,
+    cost, conv, value, impr, clicks, ctr, avgCpc
+  ];
+  const fetchLimit = Math.max(TOP_N * FETCH_FACTOR, MIN_FETCH_ROWS);
+
+  const best30Query =
+    'SELECT ' + bestFields.join(',') +
+    ' FROM shopping_performance_view ' +
+    ' WHERE ' + date30 +
+    ' ORDER BY metrics.conversions DESC, metrics.clicks DESC ' +
+    ` LIMIT ${fetchLimit} `;
+
+  const best180Query =
+    'SELECT ' + bestFields.join(',') +
+    ' FROM shopping_performance_view ' +
+    ' WHERE ' + prodDate +
+    ' ORDER BY metrics.conversions DESC, metrics.clicks DESC ' +
+    ` LIMIT ${fetchLimit} `;
+
+  // =========================
+  // RUN & EXPORT
+  // =========================
+  runReport_(campAllQuery,    ss.getSheetByName('r_camp_all'));     addRoasColumn_(ss.getSheetByName('r_camp_all'));
+  runReport_(campPmaxQuery,   ss.getSheetByName('r_camp_pmax'));    addRoasColumn_(ss.getSheetByName('r_camp_pmax'));
+  runReport_(campSearchQuery, ss.getSheetByName('r_camp_search'));  addRoasColumn_(ss.getSheetByName('r_camp_search'));
+
+  runReport_(dvQuery,         ss.getSheetByName('r_dv'));           addRoasColumn_(ss.getSheetByName('r_dv'));
+
+  runReport_(pQuery,          ss.getSheetByName('r_prod_t'));       addRoasColumn_(ss.getSheetByName('r_prod_t'));
+  runReport_(pRangeQuery,     ss.getSheetByName('r_prod_t_180'));   addRoasColumn_(ss.getSheetByName('r_prod_t_180'));
+
+  runReport_(agQuery,         ss.getSheetByName('r_ag'));           addRoasColumn_(ss.getSheetByName('r_ag'));
+
+  runReport_(assetQuery,      ss.getSheetByName('r_allads'));       // inventory only
+  runReport_(adsQuery,        ss.getSheetByName('r_ads'));          // mapping only
+
+  runReport_(zQuery,          ss.getSheetByName('zombies'));        // hygiene
+
+  // NEW: Best performer tabs (export -> filter/trim -> metrics)
+  runReport_(best30Query,  ss.getSheetByName('r_best_30d'));
+  filterBestTab_(ss.getSheetByName('r_best_30d'),  MIN_CLICKS_30D,  MIN_CONV_30D,  TOP_N);
+  addRoasColumn_(ss.getSheetByName('r_best_30d'));
+  addBestRankingColumns_(ss.getSheetByName('r_best_30d'));
+
+  runReport_(best180Query, ss.getSheetByName('r_best_180d'));
+  filterBestTab_(ss.getSheetByName('r_best_180d'), MIN_CLICKS_180D, MIN_CONV_180D, TOP_N);
+  addRoasColumn_(ss.getSheetByName('r_best_180d'));
+  addBestRankingColumns_(ss.getSheetByName('r_best_180d'));
+}
+
+// === HELPERS ===
+function ensureSheetTabs_(ss, names) {
+  names.forEach(name => { if (!ss.getSheetByName(name)) ss.insertSheet(name); });
+}
+
+function runReport_(query, sheet) {
+  try {
+    const report = AdsApp.report(query);
+    sheet.clear();
+    report.exportToSheet(sheet);
+  } catch (e) {
+    Logger.log('Query failed:\n' + query + '\n' + e);
+    throw e;
+  }
+}
+
+/**
+ * Filter a "best performers" sheet by min clicks / min conversions and keep only topN rows.
+ * Assumes the sheet is already sorted by conversions desc, clicks desc (from GAQL ORDER BY).
+ */
+function filterBestTab_(sheet, minClicks, minConv, topN) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return;
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const clicksIdx = headers.indexOf('metrics.clicks');
+  const convIdx   = headers.indexOf('metrics.conversions');
+
+  if (clicksIdx === -1 || convIdx === -1) return;
+
+  const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const filtered = data.filter(row => {
+    const clicks = Number(row[clicksIdx]) || 0;
+    const conv   = Number(row[convIdx]) || 0;
+    const passClicks = (minClicks > 0) ? (clicks >= minClicks) : true;
+    const passConv   = (minConv   > 0) ? (conv   >= minConv)   : true;
+    return passClicks && passConv;
+  });
+
+  // Trim to topN (keep the ordering produced by GAQL)
+  const trimmed = (topN > 0) ? filtered.slice(0, topN) : filtered;
+
+  // Rewrite the sheet (headers + filtered rows)
+  sheet.clear();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  if (trimmed.length > 0) {
+    sheet.getRange(2, 1, trimmed.length, headers.length).setValues(trimmed);
+  }
+}
+
+// Convert column index (1-based) to A1 letter
+function columnToLetter_(col) {
+  let temp, letter = '';
+  while (col > 0) {
+    temp = (col - 1) % 26;
+    letter = String.fromCharCode(temp + 65) + letter;
+    col = (col - temp - 1) / 26;
+  }
+  return letter;
+}
+
+/**
+ * Adds a computed ROAS column: conversions_value / (cost_micros / 1e6)
+ * Only runs if both conversions_value and cost_micros are present.
+ */
+function addRoasColumn_(sheet) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return; // no data
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const valIdx  = headers.indexOf('metrics.conversions_value');
+  const costIdx = headers.indexOf('metrics.cost_micros');
+  if (valIdx === -1 || costIdx === -1) return;
+
+  // If ROAS column already exists, skip
+  if (headers.includes('ROAS (value/cost)')) return;
+
+  const roasCol = lastCol + 1;
+  sheet.getRange(1, roasCol).setValue('ROAS (value/cost)');
+
+  const valColA1  = columnToLetter_(valIdx + 1);
+  const costColA1 = columnToLetter_(costIdx + 1);
+
+  // Set formula for all data rows
+  const firstDataRow = 2;
+  const formula = `=IFERROR(${valColA1}${firstDataRow}/(${costColA1}${firstDataRow}/1000000),"")`;
+
+  sheet.getRange(firstDataRow, roasCol, lastRow - 1, 1).clear();
+  sheet.getRange(firstDataRow, roasCol).setFormula(formula);
+
+  if (lastRow > firstDataRow) {
+    sheet.getRange(firstDataRow, roasCol).copyTo(
+      sheet.getRange(firstDataRow + 1, roasCol, lastRow - firstDataRow, 1)
+    );
+  }
+}
+
+/**
+ * Adds rank helper columns to "best" tabs:
+ * - Rank (Conversions) - descending
+ * - Rank (Clicks) - descending
+ * - Rank (Sum) - combined score
+ */
+function addBestRankingColumns_(sheet) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return;
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const convIdx   = headers.indexOf('metrics.conversions');
+  const clicksIdx = headers.indexOf('metrics.clicks');
+  if (convIdx === -1 || clicksIdx === -1) return;
+
+  // If rank columns already exist, skip
+  if (headers.includes('Rank (Conversions)') &&
+      headers.includes('Rank (Clicks)') &&
+      headers.includes('Rank (Sum)')) return;
+
+  const convColA1   = columnToLetter_(convIdx + 1);
+  const clicksColA1 = columnToLetter_(clicksIdx + 1);
+
+  const rankConvCol  = lastCol + 1;
+  const rankClickCol = lastCol + 2;
+  const rankSumCol   = lastCol + 3;
+
+  sheet.getRange(1, rankConvCol).setValue('Rank (Conversions)');
+  sheet.getRange(1, rankClickCol).setValue('Rank (Clicks)');
+  sheet.getRange(1, rankSumCol).setValue('Rank (Sum)');
+
+  const firstDataRow = 2;
+  const lastDataRow  = lastRow;
+
+  // Descending ranks
+  const rankConvFormula  = `=IFERROR(RANK.EQ(${convColA1}${firstDataRow},${convColA1}$${firstDataRow}:${convColA1}$${lastDataRow},0),"")`;
+  const rankClickFormula = `=IFERROR(RANK.EQ(${clicksColA1}${firstDataRow},${clicksColA1}$${firstDataRow}:${clicksColA1}$${lastDataRow},0),"")`;
+  const rankSumFormula   = `=IFERROR(${columnToLetter_(rankConvCol)}${firstDataRow}+${columnToLetter_(rankClickCol)}${firstDataRow},"")`;
+
+  // Clear & set
+  sheet.getRange(firstDataRow, rankConvCol, lastRow - 1, 1).clear();
+  sheet.getRange(firstDataRow, rankClickCol, lastRow - 1, 1).clear();
+  sheet.getRange(firstDataRow, rankSumCol, lastRow - 1, 1).clear();
+
+  sheet.getRange(firstDataRow, rankConvCol).setFormula(rankConvFormula);
+  sheet.getRange(firstDataRow, rankClickCol).setFormula(rankClickFormula);
+  sheet.getRange(firstDataRow, rankSumCol).setFormula(rankSumFormula);
+
+  // Fill down
+  if (lastRow > firstDataRow) {
+    sheet.getRange(firstDataRow, rankConvCol).copyTo(
+      sheet.getRange(firstDataRow + 1, rankConvCol, lastRow - firstDataRow, 1)
+    );
+    sheet.getRange(firstDataRow, rankClickCol).copyTo(
+      sheet.getRange(firstDataRow + 1, rankClickCol, lastRow - firstDataRow, 1)
+    );
+    sheet.getRange(firstDataRow, rankSumCol).copyTo(
+      sheet.getRange(firstDataRow + 1, rankSumCol, lastRow - firstDataRow, 1)
+    );
+  }
+}
